@@ -15,6 +15,7 @@ Open the URL Vite prints. One finger or a pencil draws. Two fingers spin. Pinch 
 
 - **Lasso** draws a loop and fills only the faces you can see.
 - **Pen** drops corner points on the surface. Fill, or tap the first point to close.
+- **Seam** connects points along mesh edges. Orbit to trace around a feature, select **Close seam**, then tap either side to paint the connected region, including surfaces out of view. Points snap to mesh vertices. On coarse meshes, use Pen for a precise boundary in the current view.
 - **Brush** and **Eraser** stamp a circle. Eraser returns faces to filament 1.
 - **Wand** grows across faces that still face the same way. Spread is the angle limit.
 - **Spin** orbits. Two fingers or right-drag also orbit.
@@ -39,4 +40,6 @@ STL files are treated as Z-up millimeters, shown Y-up, and written back Z-up.
 
 `mesh.ts` does not import Three.js.
 
-The color still stops on the mesh’s existing triangles. A smooth pen line is not cut into the surface yet.
+Pen Fill follows the closed path on the visible surface, subdividing triangles along the color boundary while preserving the model’s shape. Fill is one undo step and the exported 3MF uses the painted triangles shown on screen. Keep the corners in view and use a loop that does not cross itself. The guide skips empty space and Fill clips paint to the visible surface. Pen and Seam keep separate drafts and guides.
+
+Run the geometry tests with `node --test tests/*.test.ts` on Node 22.18 or newer.

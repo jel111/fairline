@@ -6,6 +6,7 @@ import {
   Lasso,
   Paintbrush,
   PenTool,
+  Route,
   Rotate3d,
   RotateCcw,
   Undo2,
@@ -19,6 +20,7 @@ import { PainterEngine, type PainterInfo, type Tool } from "@/components/painter
 const TOOLS: { id: Tool; label: string; icon: typeof Paintbrush }[] = [
   { id: "lasso", label: "Lasso", icon: Lasso },
   { id: "pen", label: "Pen", icon: PenTool },
+  { id: "seam", label: "Seam", icon: Route },
   { id: "brush", label: "Brush", icon: Paintbrush },
   { id: "eraser", label: "Eraser", icon: Eraser },
   { id: "wand", label: "Wand", icon: Wand2 },
@@ -44,6 +46,8 @@ export function PainterApp() {
     undo: 0,
     redo: 0,
     penPoints: 0,
+    seamPoints: 0,
+    seamClosed: false,
     name: "Mascot",
     status: "Opening the bench…",
   });
@@ -199,6 +203,26 @@ export function PainterApp() {
               <button
                 type="button"
                 onClick={() => engineRef.current?.clearPen()}
+                className="inline-flex h-11 shrink-0 items-center gap-2 rounded-md bg-surface-2 px-3 text-sm font-medium text-fg"
+              >
+                <X className="size-4" />
+                Clear
+              </button>
+            )}
+            {tool === "seam" && info.seamPoints >= 3 && !info.seamClosed && (
+              <button
+                type="button"
+                onClick={() => engineRef.current?.closeSeam()}
+                className="inline-flex h-11 shrink-0 items-center gap-2 rounded-md bg-fg px-3 text-sm font-semibold text-bg"
+              >
+                <Check className="size-4" />
+                Close seam
+              </button>
+            )}
+            {tool === "seam" && info.seamPoints > 0 && (
+              <button
+                type="button"
+                onClick={() => engineRef.current?.clearSeam()}
                 className="inline-flex h-11 shrink-0 items-center gap-2 rounded-md bg-surface-2 px-3 text-sm font-medium text-fg"
               >
                 <X className="size-4" />

@@ -10,20 +10,31 @@ import {
   smoothVertexNormals,
   zUpToYUp,
 } from "@/lib/paint/mesh";
+import { SurfaceSeam } from "@/lib/paint/surfaceSeam";
+import { cutPen, isSimpleLoop } from "@/lib/paint/penCut";
 import { createMascot } from "@/components/painter/mascot";
 
-export type Tool = "brush" | "eraser" | "lasso" | "pen" | "wand" | "orbit";
+export type Tool = "brush" | "eraser" | "lasso" | "pen" | "seam" | "wand" | "orbit";
 
 export type PainterInfo = {
   faces: number;
   undo: number;
   redo: number;
   penPoints: number;
+  seamPoints: number;
+  seamClosed: boolean;
   name: string;
   status: string;
 };
 
 type Stroke = Map<number, number>;
+type Surface = {
+  positions: Float32Array;
+  slots: Uint8Array;
+  shading?: Float32Array;
+  sourceFaces?: Uint32Array;
+};
+type HistoryEntry = { faces: Uint32Array; prev: Uint8Array } | Surface;
 
 const ID_VERT = `
 precision highp float;
@@ -56,8 +67,8 @@ export class PainterEngine {
   private mesh: THREE.Mesh | null = null;
   private idMesh: THREE.Mesh | null = null;
   private grid: THREE.GridHelper;
-  private positions: Float32Array<ArrayBufferLike> = new Float32Array();
-  private faceSlot = new Uint8Array();
+  private positions: Float32Array = new Float32Array();
+  private faceSlot: Uint8Array = new Uint8Array();
   private adjacency: number[][] = [];
   private normals: Float32Array<ArrayBufferLike> = new Float32Array();
   private colorAttr: THREE.BufferAttribute | null = null;
@@ -67,8 +78,8 @@ export class PainterEngine {
   private filament = 2;
   private brushPx = 28;
   private wandDegrees = 32;
-  private undoStack: { faces: Uint32Array; prev: Uint8Array }[] = [];
-  private redoStack: { faces: Uint32Array; prev: Uint8Array }[] = [];
+  private undoStack: HistoryEntry[] = [];
+  private redoStack: HistoryEntry[] = [];
   private stroke: Stroke | null = null;
   private pointers = new Map<number, { x: number; y: number }>();
   private gesture: "idle" | "tool" | "orbit" = "idle";
@@ -84,6 +95,22 @@ export class PainterEngine {
   private lasso: { x: number; y: number }[] = [];
   private pen: THREE.Vector3[] = [];
   private dragPen = -1;
+  private sourcePositions: Float32Array = new Float32Array();
+  private sourceFaces?: Uint32Array;
+  private seam: SurfaceSeam | null = null;
+  private seamPath: number[] = [];
+  private seamAnchors: number[] = [];
+  private seamSides: Uint8Array | null = null;
+  private seamGuide = new THREE.Group();
+  private seamMaterial = new THREE.ShaderMaterial({
+    vertexShader: `void main() {
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      gl_Position.z -= 0.00005 * gl_Position.w;
+      gl_PointSize = 7.0;
+    }`,
+    fragmentShader: "void main() { gl_FragColor = vec4(0.25, 0.95, 0.86, 1.0); }",
+    depthWrite: false,
+  });
   private pointer = { x: 0, y: 0, inside: false };
   private name = "Mascot";
   private status = "Draw around a region. Release to fill it.";
@@ -125,7 +152,7 @@ export class PainterEngine {
     this.scene.add(fill);
     this.grid = new THREE.GridHelper(280, 14, 0x3a3a40, 0x242428);
     this.grid.position.y = 0;
-    this.scene.add(this.grid);
+    this.scene.add(this.grid, this.seamGuide);
     this.setPalette(this.palette);
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(view.parentElement ?? view);
@@ -154,6 +181,9 @@ export class PainterEngine {
     this.view.removeEventListener("contextmenu", this.onContext);
     window.removeEventListener("keydown", this.onKey);
     this.clearMeshes();
+    this.resetSeam();
+    cancelAnimationFrame(this.raf);
+    this.seamMaterial.dispose();
     this.idTarget?.dispose();
     this.grid.geometry.dispose();
     const mat = this.grid.material;
@@ -166,9 +196,7 @@ export class PainterEngine {
     this.tool = tool;
     this.lasso = [];
     this.dragPen = -1;
-    if (tool !== "pen") {
-      /* keep the pen path so it can be edited after a quick orbit */
-    }
+    this.seamGuide.visible = tool === "seam" || tool === "orbit";
     this.statusForTool();
     this.emit();
     this.requestRender();
@@ -206,14 +234,163 @@ export class PainterEngine {
   }
 
   fillPen() {
-    if (this.pen.length < 3) return;
-    const poly = this.pen.map((point) => this.project(point));
-    if (poly.some((p) => p.z > 1)) {
-      this.status = "Part of the path is behind the view. Orbit until the loop is facing you.";
+    if (this.tool !== "pen" || this.pen.length < 3) return;
+    this.ensureId();
+    const loop = this.pen.map(point => this.project(point));
+    if (!isSimpleLoop(loop) || this.pen.some((point, i) => {
+      const p = loop[i];
+      if (p.z < -1 || p.z >= 1 || p.x < 0 || p.y < 0
+        || p.x >= this.overlay.width || p.y >= this.overlay.height) return true;
+      const hit = this.hit(p.x, p.y);
+      return !hit || hit.distanceTo(point) > this.radius * 1e-5;
+    })) {
+      this.status = "Draw a simple loop with every point in view.";
       this.emit();
       return;
     }
-    this.applyPolygon(poly.map((p) => ({ x: p.x, y: p.y })));
+
+    const matrix = new THREE.Matrix4().multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+    const clip = new THREE.Vector4();
+    const project = (x: number, y: number, z: number) => {
+      clip.set(x, y, z, 1).applyMatrix4(matrix);
+      return {
+        x: (clip.x / clip.w * 0.5 + 0.5) * this.overlay.width,
+        y: (0.5 - clip.y / clip.w * 0.5) * this.overlay.height,
+        w: clip.w,
+        z: clip.z / clip.w,
+      };
+    };
+    const before = this.surface();
+    const projected = new Map<number, ReturnType<typeof project>[]>();
+    const projectFace = (face: number) => {
+      let triangle = projected.get(face);
+      if (!triangle) {
+        triangle = [0, 3, 6].map(corner => {
+          const i = face * 9 + corner;
+          return project(this.positions[i], this.positions[i + 1], this.positions[i + 2]);
+        });
+        projected.set(face, triangle);
+      }
+      return triangle;
+    };
+    const result = cutPen(this.positions, this.faceSlot, this.polygonFaces(loop), loop,
+      this.filament, project, (face, triangle) =>
+        this.foregroundFaces(face, triangle, loop).map(projectFace), before.shading);
+    if (!result) {
+      this.status = "No paint applied. Try a smaller loop on the visible surface or choose another filament.";
+      this.emit();
+      return;
+    }
+    // Seam uses the imported topology. Preserve the source-face identity of Pen subdivisions.
+    const sourceFaces = result.parents.map(face => before.sourceFaces?.[face] ?? face);
+    this.replaceSurface({ ...result, sourceFaces });
+    this.undoStack.push(before);
+    if (this.undoStack.length > 40) this.undoStack.shift();
+    this.redoStack = [];
+    this.pen = [];
+    this.status = "Filled the pen region.";
+    this.emit();
+    this.requestRender();
+  }
+
+  closeSeam() {
+    if (this.tool !== "seam" || !this.seam || this.seamAnchors.length < 3 || this.seamSides) return;
+    const closing = this.seam.extend(this.seamPath, this.seamPath[0]);
+    const closed = closing && [...this.seamPath, ...closing.slice(1)];
+    const sides = closed && this.seam.sides(closed);
+    if (!closed || !sides) {
+      this.status = "This seam doesn't separate two regions. Add a point to guide it or clear the seam.";
+      this.emit();
+      return;
+    }
+    this.seamPath = closed;
+    this.seamSides = sides;
+    this.updateSeamGuide();
+    this.status = "Tap either side of the seam to paint that region.";
+    this.emit();
+  }
+
+  clearSeam() {
+    this.seamPath = [];
+    this.seamAnchors = [];
+    this.seamSides = null;
+    this.updateSeamGuide();
+    this.statusForTool();
+    this.emit();
+  }
+
+  private resetSeam() {
+    this.seam = null;
+    this.seamPath = [];
+    this.seamAnchors = [];
+    this.seamSides = null;
+    this.updateSeamGuide();
+  }
+
+  private updateSeamGuide() {
+    for (const child of [...this.seamGuide.children]) {
+      this.seamGuide.remove(child);
+      (child as THREE.Line | THREE.Points).geometry.dispose();
+    }
+    const seam = this.seam;
+    if (seam && this.seamPath.length) {
+      const geometry = (ids: number[]) => new THREE.BufferGeometry().setAttribute("position",
+        new THREE.Float32BufferAttribute(ids.flatMap(id => [...seam.vertices[id]]), 3));
+      this.seamGuide.add(new THREE.Line(geometry(this.seamPath), this.seamMaterial));
+      this.seamGuide.add(new THREE.Points(geometry(this.seamAnchors), this.seamMaterial));
+    }
+    this.requestRender();
+  }
+
+  private seamTap(point: { x: number; y: number }) {
+    const hit = this.hitFace(point.x, point.y);
+    if (!hit || hit.faceIndex == null) {
+      this.status = "Tap the model to place a seam point or choose a region.";
+      this.emit();
+      return;
+    }
+    const sourceFace = this.sourceFaces?.[hit.faceIndex] ?? hit.faceIndex;
+    if (this.seamSides) {
+      const side = this.seamSides[sourceFace];
+      if (!side) {
+        this.status = "Tap a region connected to the seam.";
+        this.emit();
+        return;
+      }
+      this.stroke = new Map();
+      const faces: number[] = [];
+      for (let face = 0; face < this.faceSlot.length; face++) {
+        const source = this.sourceFaces?.[face] ?? face;
+        if (this.seamSides[source] === side && this.faceSlot[face] !== this.filament) faces.push(face);
+      }
+      this.assign(faces);
+      this.endStroke();
+      this.seamPath = [];
+      this.seamAnchors = [];
+      this.seamSides = null;
+      this.updateSeamGuide();
+      this.status = faces.length ? "Painted the region up to the seam." : "That region already uses this filament.";
+      this.emit();
+      return;
+    }
+
+    this.seam ??= new SurfaceSeam(this.sourcePositions);
+    const anchor = this.seam.anchor(sourceFace, hit.point.toArray());
+    if (this.seamAnchors.length >= 3 && anchor === this.seamAnchors[0]) {
+      this.closeSeam();
+      return;
+    }
+    const segment = this.seamPath.length ? this.seam.extend(this.seamPath, anchor) : [anchor];
+    if (!segment) {
+      this.status = "Choose another point on this surface. Seam segments can't cross or double back.";
+      this.emit();
+      return;
+    }
+    this.seamPath = this.seamPath.length ? this.seamPath.concat(segment.slice(1)) : segment;
+    this.seamAnchors.push(anchor);
+    this.updateSeamGuide();
+    this.statusForTool();
+    this.emit();
   }
 
   clearPen() {
@@ -261,17 +438,42 @@ export class PainterEngine {
     name: string,
     toFile: (x: number, y: number, z: number) => [number, number, number],
   ) {
-    this.clearMeshes();
-    this.positions = positions;
     this.toFile = toFile;
     this.name = name;
     const faceCount = positions.length / 9;
-    this.faceSlot = new Uint8Array(faceCount);
+    this.sourcePositions = positions;
+    this.resetSeam();
+    this.replaceSurface({ positions, slots: new Uint8Array(faceCount) });
+    this.pen = [];
+    this.lasso = [];
+    this.undoStack = [];
+    this.redoStack = [];
+    this.frame(positions);
+    this.status = `${name} · ${faceCount.toLocaleString()} faces`;
+    this.emit();
+    this.requestRender();
+  }
+
+  private surface(): Surface {
+    return {
+      positions: this.positions,
+      slots: this.faceSlot,
+      sourceFaces: this.sourceFaces,
+      shading: this.mesh?.geometry.getAttribute("normal").array as Float32Array | undefined,
+    };
+  }
+
+  private replaceSurface({ positions, slots, shading, sourceFaces }: Surface) {
+    this.clearMeshes();
+    this.sourceFaces = sourceFaces;
+    this.positions = positions;
+    this.faceSlot = slots;
+    const faceCount = slots.length;
     this.adjacency = buildAdjacency(positions);
     this.normals = faceNormals(positions);
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute("normal", new THREE.BufferAttribute(smoothVertexNormals(positions), 3));
+    geometry.setAttribute("normal", new THREE.BufferAttribute(shading ?? smoothVertexNormals(positions), 3));
     const colors = new Float32Array(faceCount * 9);
     this.colorAttr = new THREE.BufferAttribute(colors, 3);
     geometry.setAttribute("color", this.colorAttr);
@@ -296,15 +498,7 @@ export class PainterEngine {
     });
     this.idMesh = new THREE.Mesh(idGeometry, idMaterial);
     this.idScene.add(this.idMesh);
-    this.pen = [];
-    this.lasso = [];
-    this.undoStack = [];
-    this.redoStack = [];
-    this.frame(positions);
     this.idDirty = true;
-    this.status = `${name} · ${faceCount.toLocaleString()} faces`;
-    this.emit();
-    this.requestRender();
   }
 
   private clearMeshes() {
@@ -398,20 +592,49 @@ export class PainterEngine {
     if (this.lasso.length > 1) {
       this.strokeScreen(ctx, this.lasso, false);
     }
-    if (this.pen.length > 0) {
-      const projected = this.pen.map((point) => this.project(point));
-      const visible = projected.filter((point) => point.z < 1);
-      if (visible.length > 1) this.strokeScreen(ctx, visible, true);
-      for (const point of projected) {
-        if (point.z > 1) continue;
-        ctx.beginPath();
-        ctx.arc(point.x, point.y, 6, 0, Math.PI * 2);
-        ctx.fillStyle = "#f3f2ef";
-        ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = "#141416";
-        ctx.stroke();
+    if (this.tool === "pen" && this.gesture !== "orbit" && this.pen.length) {
+      this.drawPenOverlay(ctx);
+    }
+  }
+
+  private drawPenOverlay(ctx: CanvasRenderingContext2D) {
+    this.ensureId();
+    const projected = this.pen.map(point => this.project(point));
+    const onModel = (point: { x: number; y: number }) =>
+      this.sample(Math.floor(point.x), Math.floor(point.y)) > 0;
+    const visible = projected.map((point, i) => {
+      if (point.z < -1 || point.z >= 1 || !onModel(point)) return false;
+      const hit = this.hit(point.x, point.y);
+      return !!hit && hit.distanceTo(this.pen[i]) <= this.radius * 1e-5;
+    });
+    const segments = projected.length >= 3 ? projected.length : projected.length - 1;
+    for (let i = 0; i < segments; i++) {
+      const j = (i + 1) % projected.length;
+      if (!visible[i] || !visible[j]) continue;
+      const a = projected[i], b = projected[j];
+      const steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y)));
+      let run: { x: number; y: number }[] = [];
+      for (let step = 0; step <= steps; step++) {
+        const t = step / steps;
+        const point = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+        if (onModel(point)) run.push(point);
+        else {
+          if (run.length > 1) this.strokeScreen(ctx, run, false);
+          run = [];
+        }
       }
+      if (run.length > 1) this.strokeScreen(ctx, run, false);
+    }
+    for (let i = 0; i < projected.length; i++) {
+      if (!visible[i]) continue;
+      const point = projected[i];
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, 6, 0, Math.PI * 2);
+      ctx.fillStyle = "#f3f2ef";
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "#141416";
+      ctx.stroke();
     }
   }
 
@@ -501,7 +724,7 @@ export class PainterEngine {
 
   private onPointerMove = (event: PointerEvent) => {
     const point = this.localPoint(event);
-    this.pointers.set(event.pointerId, point);
+    if (this.pointers.has(event.pointerId)) this.pointers.set(event.pointerId, point);
     this.pointer = { ...point, inside: true };
     if (this.pointers.size >= 2 && this.gesture === "orbit") {
       this.orbitBy(point.x - this.lastX, point.y - this.lastY);
@@ -555,7 +778,9 @@ export class PainterEngine {
     if (this.gesture === "tool") {
       if (this.tool === "brush" || this.tool === "eraser") this.endStroke();
       if (this.tool === "lasso") this.finishLasso();
-      if (this.tool === "pen") this.penUp(point);
+      if (this.tool === "pen" && event.type === "pointerup") this.penUp(point);
+      if (this.tool === "seam" && event.type === "pointerup"
+        && Math.hypot(point.x - this.lastX, point.y - this.lastY) < 12) this.seamTap(point);
     }
     if (this.pointers.size === 0) this.gesture = "idle";
     this.idDirty = true;
@@ -598,13 +823,6 @@ export class PainterEngine {
       if (!moved && index === 0 && this.pen.length >= 3) this.fillPen();
       return;
     }
-    if (this.pen.length >= 3) {
-      const first = this.project(this.pen[0]);
-      if (Math.hypot(first.x - point.x, first.y - point.y) < 18) {
-        this.fillPen();
-        return;
-      }
-    }
     const hit = this.hit(point.x, point.y);
     if (!hit) {
       this.status = "Tap the model to drop a point.";
@@ -622,7 +840,9 @@ export class PainterEngine {
     for (let i = 0; i < this.pen.length; i++) {
       const projected = this.project(this.pen[i]);
       const d = Math.hypot(projected.x - point.x, projected.y - point.y);
-      if (d < dist) {
+      if (d < dist && projected.z >= -1 && projected.z < 1) {
+        const hit = this.hit(projected.x, projected.y);
+        if (!hit || hit.distanceTo(this.pen[i]) > this.radius * 1e-5) continue;
         dist = d;
         best = i;
       }
@@ -638,6 +858,12 @@ export class PainterEngine {
   }
 
   private applyPolygon(poly: { x: number; y: number }[]) {
+    this.stroke = new Map();
+    this.assign(this.polygonFaces(poly));
+    this.endStroke();
+  }
+
+  private polygonFaces(poly: { x: number; y: number }[]) {
     this.ensureId();
     let minX = Infinity;
     let minY = Infinity;
@@ -663,9 +889,25 @@ export class PainterEngine {
         if (id > 0) faces.add(id - 1);
       }
     }
-    this.stroke = new Map();
-    this.assign(faces);
-    this.endStroke();
+    return faces;
+  }
+
+  private foregroundFaces(face: number, triangle: { x: number; y: number }[], loop: { x: number; y: number }[]) {
+    const x0 = Math.max(0, Math.floor(Math.max(Math.min(...triangle.map(p => p.x)), Math.min(...loop.map(p => p.x)))));
+    const y0 = Math.max(0, Math.floor(Math.max(Math.min(...triangle.map(p => p.y)), Math.min(...loop.map(p => p.y)))));
+    const x1 = Math.min(this.overlay.width - 1, Math.ceil(Math.min(Math.max(...triangle.map(p => p.x)), Math.max(...loop.map(p => p.x)))));
+    const y1 = Math.min(this.overlay.height - 1, Math.ceil(Math.min(Math.max(...triangle.map(p => p.y)), Math.max(...loop.map(p => p.y)))));
+    const faces = new Set<number>();
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const id = this.sample(x, y);
+        if (!id || id === face + 1 || faces.has(id - 1)) continue;
+        if (pointInPolygon(x + 0.5, y + 0.5, triangle) && pointInPolygon(x + 0.5, y + 0.5, loop)) {
+          faces.add(id - 1);
+        }
+      }
+    }
+    return [...faces];
   }
 
   private wandAt(point: { x: number; y: number }) {
@@ -751,21 +993,24 @@ export class PainterEngine {
     this.emit();
   }
 
-  private swapHistory(
-    from: { faces: Uint32Array; prev: Uint8Array }[],
-    to: { faces: Uint32Array; prev: Uint8Array }[],
-  ) {
+  private swapHistory(from: HistoryEntry[], to: HistoryEntry[]) {
     const patch = from.pop();
     if (!patch || !this.colorAttr) return;
-    const next = new Uint8Array(patch.faces.length);
-    for (let i = 0; i < patch.faces.length; i++) {
-      const face = patch.faces[i];
-      next[i] = this.faceSlot[face];
-      this.faceSlot[face] = patch.prev[i];
-      this.writeFaceColor(face);
+    if ("positions" in patch) {
+      const current = this.surface();
+      this.replaceSurface(patch);
+      to.push(current);
+    } else {
+      const next = new Uint8Array(patch.faces.length);
+      for (let i = 0; i < patch.faces.length; i++) {
+        const face = patch.faces[i];
+        next[i] = this.faceSlot[face];
+        this.faceSlot[face] = patch.prev[i];
+        this.writeFaceColor(face);
+      }
+      to.push({ faces: patch.faces, prev: next });
+      this.colorAttr.needsUpdate = true;
     }
-    to.push({ faces: patch.faces, prev: next });
-    this.colorAttr.needsUpdate = true;
     this.status = from === this.undoStack ? "Undid a stroke." : "Redid a stroke.";
     this.emit();
     this.requestRender();
@@ -800,6 +1045,7 @@ export class PainterEngine {
       });
       this.idPixels = new Uint8Array(width * height * 4);
     }
+    this.placeCamera();
     const previousTarget = this.renderer.getRenderTarget();
     const previousClear = this.renderer.getClearColor(new THREE.Color());
     this.renderer.setRenderTarget(this.idTarget);
@@ -824,12 +1070,17 @@ export class PainterEngine {
   }
 
   private hit(x: number, y: number): THREE.Vector3 | null {
+    return this.hitFace(x, y)?.point.clone() ?? null;
+  }
+
+  private hitFace(x: number, y: number) {
     if (!this.mesh) return null;
+    if (this.idDirty) this.placeCamera();
     const width = this.overlay.width || 1;
     const height = this.overlay.height || 1;
     this.raycaster.setFromCamera(new THREE.Vector2((x / width) * 2 - 1, -(y / height) * 2 + 1), this.camera);
     const hits = this.raycaster.intersectObject(this.mesh, false);
-    return hits[0]?.point.clone() ?? null;
+    return hits[0] ?? null;
   }
 
   private onKey = (event: KeyboardEvent) => {
@@ -844,7 +1095,8 @@ export class PainterEngine {
     }
     if (key === "escape") {
       this.lasso = [];
-      this.clearPen();
+      if (this.tool === "seam") this.clearSeam();
+      else this.clearPen();
     } else if (key === "enter" && this.tool === "pen") {
       this.fillPen();
     } else if (key === "[") {
@@ -862,6 +1114,9 @@ export class PainterEngine {
       eraser: "Drag to put faces back on the first filament.",
       lasso: "Draw around a region. Release to fill it.",
       pen: "Tap corners on the model. Tap the first point to fill.",
+      seam: this.seamSides ? "Tap either side of the seam to paint that region."
+        : this.seamAnchors.length >= 3 ? "Orbit to keep tracing, or choose Close seam."
+        : "Tap along the color boundary. Orbit to trace around the model.",
       wand: "Tap a region. It stops where the surface turns away.",
       orbit: "Drag to spin. Pinch or scroll to zoom.",
     };
@@ -874,6 +1129,8 @@ export class PainterEngine {
       undo: this.undoStack.length,
       redo: this.redoStack.length,
       penPoints: this.pen.length,
+      seamPoints: this.seamAnchors.length,
+      seamClosed: this.seamSides !== null,
       name: this.name,
       status: this.status,
     });
